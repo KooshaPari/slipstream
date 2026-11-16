@@ -15,3 +15,7 @@ pub mod linux;
 
 #[cfg(target_os = "windows")]
 pub mod windows;
+
+/// macOS: ScreenCaptureKit. Scaffold — see `darwin/mod.rs`.
+#[cfg(target_os = "macos")]
+pub mod darwin;

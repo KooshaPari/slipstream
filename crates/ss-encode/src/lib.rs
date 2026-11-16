@@ -1835,3 +1835,8 @@ mod tests {
         assert!(err.to_string().contains("H.264"), "{err:#}");
     }
 }
+
+// ---- macOS (darwin) host encode backend: scaffold, see `backend/darwin/mod.rs` ---------------
+#[cfg(target_os = "macos")]
+#[path = "backend/darwin/mod.rs"]
+mod darwin;

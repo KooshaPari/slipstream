@@ -69,10 +69,14 @@ mod monitor_id_tests {
             .unwrap_err()
             .to_string();
         assert!(err.contains("empty monitor name"), "{err}");
-        let err = resolve_session_monitor_id(Some("gdi:\\\\.\\\\DISPLAY9"), &monitors)
-            .unwrap_err()
-            .to_string();
+        // `{err}` on an anyhow error shows only the outermost context; the resolver's reason lives
+        // in the chain, so format the whole chain.
+        let err = format!(
+            "{:#}",
+            resolve_session_monitor_id(Some("gdi:\\\\.\\\\DISPLAY9"), &monitors).unwrap_err()
+        );
         assert!(err.contains("no monitor named"), "{err}");
+        assert!(err.contains("monitor_id"), "{err}");
     }
 }
 

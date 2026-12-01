@@ -216,6 +216,10 @@ fn is_kwin_name(name: &str) -> bool {
 ///
 /// A compositor is a compiled binary, so an interpreter image can never be KWin — and its `comm`
 /// is the peer's own `PR_SET_NAME` choice, which is exactly the spoofable name this check removed.
+///
+/// Only the tests name an interpreter now: production decides on the resolved image realpath (see
+/// [`image_is_kwin`]), and an interpreter's `exe` simply fails the KWin-name and prefix checks.
+#[cfg(test)]
 fn is_interpreter(name: &str) -> bool {
     matches!(
         name,
@@ -233,16 +237,66 @@ fn is_interpreter(name: &str) -> bool {
     ) || name.starts_with("python3.")
 }
 
+/// Install roots a compositor image is allowed to be executed from.
+///
+/// A name alone is not identity: any same-uid process can `exec` a copy of KWin from a directory it
+/// controls, so the resolved realpath must also lie under a root only a privileged installer writes
+/// to. A build tree, a temp directory or an attacker's `$HOME` is therefore refused even when the
+/// file is named `kwin_wayland`.
+const TRUSTED_INSTALL_PREFIXES: &[&str] = &[
+    "/nix/store/",
+    "/usr/bin/",
+    "/usr/lib/",
+    "/usr/libexec/",
+    "/usr/local/bin/",
+    "/bin/",
+];
+
+/// Whether the resolved image path lives under a trusted install prefix.
+///
+/// `path` is the canonical realpath produced by [`resolve_exe`], so every symlink component has
+/// already been resolved and a prefix match on the string cannot be spoofed by a `..` segment.
+fn is_trusted_install_path(path: &Path) -> bool {
+    if !path.is_absolute() {
+        return false;
+    }
+    let text = path.to_string_lossy();
+    if TRUSTED_INSTALL_PREFIXES
+        .iter()
+        .any(|prefix| text.starts_with(prefix))
+    {
+        return true;
+    }
+    #[cfg(test)]
+    {
+        // Tests materialise a real image under a temp root (they cannot write `/usr/bin` without
+        // root). Registering that root stands in for an install prefix; the file and realpath
+        // checks that decide acceptance are identical to production.
+        if let Ok(roots) = TEST_TRUSTED_ROOTS.lock() {
+            if roots.iter().any(|root| path.starts_with(root)) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+#[cfg(test)]
+/// Extra install roots the tests may treat as trusted (see [`is_trusted_install_path`]).
+static TEST_TRUSTED_ROOTS: std::sync::Mutex<Vec<PathBuf>> = std::sync::Mutex::new(Vec::new());
+
 /// Whether the peer's *image* is KWin.
 ///
-/// The executable link is the only input. `comm` is deliberately not consulted: it is a 15-byte
-/// string the peer sets with `PR_SET_NAME`, so letting it decide — even "on top of" a verified
-/// uid — would let any same-uid process claim the compositor role by naming itself `kwin_wayland`.
-/// A wrapper script is refused with it: the script's `exe` is its interpreter, not KWin.
+/// Three facts must agree, and `comm` is never one of them: it is a 15-byte string the peer sets
+/// with `PR_SET_NAME`, so letting it decide — even "on top of" a verified uid — would let any
+/// same-uid process claim the compositor role by naming itself `kwin_wayland`. The decision rests
+/// on the resolved `/proc/<pid>/exe` realpath: its basename must be a KWin name, it must be a
+/// regular file, and it must sit under a trusted install prefix. An interpreter is refused because
+/// its `exe` is the interpreter, never KWin, so the old interpreter/`comm` fallback is gone.
 fn image_is_kwin(identity: &PeerIdentity) -> bool {
-    let exe_name = identity.exe_name();
-    let normalised = exe_name.trim_start_matches('.').to_ascii_lowercase();
-    !is_interpreter(&normalised) && is_kwin_name(&exe_name)
+    is_kwin_name(&identity.exe_name())
+        && identity.exe.is_file()
+        && is_trusted_install_path(&identity.exe)
 }
 
 /// Apply the caller's rule to a peer, or explain why it is refused.
@@ -758,6 +812,20 @@ mod tests {
         std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
     }
 
+    /// Treat `root` as an install prefix for this test run.
+    ///
+    /// The fixture cannot write a real KWin image under `/usr/bin` without root, so it registers
+    /// the temp root it owns as a stand-in install prefix. Acceptance still requires a real regular
+    /// file with the KWin basename at the resolved path (see [`is_trusted_install_path`]).
+    fn trust_root(root: &Path) {
+        let mut roots = TEST_TRUSTED_ROOTS
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if !roots.iter().any(|known| known == root) {
+            roots.push(root.to_path_buf());
+        }
+    }
+
     /// A `/proc` fixture: one pid whose `exe` link and `comm` the test controls, backed by a real
     /// file so the link resolves to an inode.
     ///
@@ -776,6 +844,7 @@ mod tests {
             let pid = std::process::id() as i32;
             let root = std::env::temp_dir().join(format!("ss-wayland-{tag}-{pid}"));
             let _ = std::fs::remove_dir_all(&root);
+            trust_root(&root);
             let bin = root.join("bin");
             std::fs::create_dir_all(&bin).unwrap();
             let image_path = bin.join(image);
@@ -1004,7 +1073,41 @@ mod tests {
         let identity = fixture.identity().expect("a real image has an identity");
         assert_eq!(identity.exe_name(), "kwin_wayland");
         assert_eq!(identity.exe, fixture.image_path("kwin_wayland"));
+        assert!(
+            is_trusted_install_path(&identity.exe),
+            "the genuine image must resolve under a trusted prefix (here, the test's registered root)"
+        );
         assert!(peer_allowed(&own_credentials(), &identity, PeerRule::KWin).is_ok());
+    }
+
+    /// The name matches and the image is real, but it lives outside any trusted install prefix: a
+    /// same-uid process that copies KWin into a directory it controls must not become a compositor.
+    #[test]
+    fn a_kwin_named_image_outside_a_trusted_prefix_is_refused() {
+        let pid = std::process::id() as i32;
+        let root = std::env::temp_dir().join(format!("ss-wayland-untrusted-{pid}"));
+        let _ = std::fs::remove_dir_all(&root);
+        let bin = root.join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        let image = bin.join("kwin_wayland");
+        std::fs::write(&image, ELF_MAGIC).unwrap();
+        set_executable(&image);
+        let dir = root.join(pid.to_string());
+        std::fs::create_dir_all(&dir).unwrap();
+        std::os::unix::fs::symlink(&image, dir.join("exe")).unwrap();
+        std::fs::write(dir.join("comm"), "kwin_wayland\n").unwrap();
+        // No `trust_root`: this root stays outside the trusted set, like an attacker's directory.
+        let identity = peer_identity(pid, &root).expect("the image is a real regular file");
+        assert_eq!(identity.exe_name(), "kwin_wayland");
+        assert!(
+            !is_trusted_install_path(&identity.exe),
+            "a caller-controlled root is not a trusted install prefix"
+        );
+        assert!(
+            peer_allowed(&own_credentials(), &identity, PeerRule::KWin).is_err(),
+            "a KWin-named image outside a trusted prefix must not grant the compositor role"
+        );
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]

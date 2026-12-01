@@ -58,6 +58,31 @@ jobs:
           cmp "$RUNNER_TEMP/openapi.json" api/openapi.json
           cmp api/openapi.json docs-site/public/openapi.json
 
+  ss-wayland:
+    name: ss-wayland
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install native dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential clang libclang-dev pkg-config libwayland-dev
+
+      - uses: dtolnay/rust-toolchain@6c977a6ca4077a0ceb28ffbe03f59d46e9ac8772 # master, pinned
+        with:
+          toolchain: 1.96.0
+          components: clippy
+
+      # ss-wayland is Linux-only (cfg(target_os = "linux")) and had no CI gate, so a regression in
+      # the peer-identity check or the bounded compositor connect could ship with green checks.
+      # Build, lint and test it explicitly.
+      - run: cargo build -p ss-wayland --locked
+      - run: cargo clippy -p ss-wayland --all-targets --locked -- -D warnings
+      - run: cargo test -p ss-wayland --locked
+
   windows-host:
     name: Windows host compile
     runs-on: ubuntu-24.04

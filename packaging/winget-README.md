@@ -53,3 +53,46 @@ The `Hash` value from either command is the value winget expects (uppercase hexa
 2. Fill `InstallerSha256` and `ProductCode` with real values; confirm `InstallerUrl`.
 3. Re-run `winget validate packaging\winget`; it must pass with no placeholder-related failures.
 4. Only then consider a submission to winget-pkgs. This lane does not submit anything.
+
+## Verification status (2026-12-01)
+
+The installer manifest matches the PUBLISHED v0.24.0 artifact exactly, checked rather than
+assumed:
+
+- `InstallerUrl` resolves: HEAD 200, Content-Length 9,199,616
+- downloaded artifact sha256 = `10fde2cf674c2996f1433f41d0db7eb4599405c77eec5d4c8ce2edadf2ec8a33`,
+  identical to the manifest
+- its MSI Property table: ProductCode `{67178ECC-A769-4C4C-92A7-13E9A7B6397B}`,
+  UpgradeCode `{6E8D3A28-9F1C-4A2B-8D3E-7C1F4A6B9E52}`, ProductVersion 0.24.0.0, all
+  matching the manifest
+
+`verify-manifest.ps1` in this directory re-checks that pair, so drift becomes detectable:
+
+    .\verify-manifest.ps1                          # download InstallerUrl and compare
+    .\verify-manifest.ps1 -MsiPath <file.msi>      # compare a local build
+    .\verify-manifest.ps1 -Offline                 # manifest internal consistency only
+
+Exit 0 means MANIFEST_MATCHES, exit 1 means DRIFT_DETECTED with the mismatched fields named.
+
+### The published v0.24.0 MSI is now behind the tree
+
+Do NOT submit this manifest pointing at v0.24.0 unchanged. The published 9,199,616-byte MSI
+predates two fixes:
+
+- the Windows session client was linked WINDOWS_CUI, so it opened a console window
+  (fixed in feat/per-binary-icons 90e9f945)
+- the payload carried an unreferenced duplicate binary and an older build generation
+  (fixed in b2-msi 7a039562 and 3ad44bf7)
+
+A current build produces 9,404,416 bytes, sha256
+`a19f4cdff4ee1af4ff9939f84bd99bd7aaff6efb0d63b6eb7fe8e6288cd5a204`, ProductCode
+`{E0A18378-5B92-418F-8A2E-21A634911485}`. Running `verify-manifest.ps1` against it correctly
+reports DRIFT_DETECTED.
+
+Sequence for a submission:
+
+1. Cut a release containing the current MSI.
+2. Point `InstallerUrl` at that release asset.
+3. Replace `InstallerSha256` and `ProductCode` from that exact artifact.
+4. `.\verify-manifest.ps1` must print MANIFEST_MATCHES.
+5. Only then submit.

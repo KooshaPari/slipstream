@@ -12,6 +12,7 @@
 //!
 //! Decode is Media Foundation (the OS HEVC/H.264 decoder MFTs) and presentation is a Win32 window
 //! with a GDI blit: [`mf`] and [`window`]. Those two modules hold the only `unsafe` in the crate.
+#![cfg_attr(target_os = "windows", windows_subsystem = "windows")]
 #![deny(unsafe_code)]
 
 mod args;

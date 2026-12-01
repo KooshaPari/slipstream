@@ -110,9 +110,8 @@ jobs:
           components: clippy
 
       - run: >-
-          cargo clippy --all-targets --locked -- -D warnings
-          -p ss-paths -p ss-update -p ss-gpu -p ss-zerocopy -p ss-frame -p ss-clipboard
-          -p slipstream-tray
+          cargo clippy --all-targets --locked -p ss-paths -p ss-update -p ss-gpu -p ss-zerocopy
+          -p ss-frame -p ss-clipboard -p slipstream-tray -- -D warnings
       - run: >-
           cargo test --locked
           -p ss-paths -p ss-update -p ss-gpu -p ss-zerocopy -p ss-frame -p ss-clipboard

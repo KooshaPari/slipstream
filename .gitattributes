@@ -1,3 +1,7 @@
+# Vector PDF assets are binary: core.autocrlf must never rewrite their line endings, because a
+# PDF's xref table holds byte offsets (a CRLF rewrite silently invalidates the file).
+*.pdf binary
+
 # Generated C header line-ending pin.
 #
 # include/slipstream_core.h is written by crates/slipstream-core/build.rs, which

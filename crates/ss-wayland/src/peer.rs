@@ -6,11 +6,12 @@
 //! anything, because it is a 15-byte name the peer chooses for itself (`PR_SET_NAME`).
 
 use anyhow::{bail, Context, Result};
-use std::os::fd::{AsRawFd, FromRawFd, RawFd};
+use std::os::fd::{AsRawFd, FromRawFd, IntoRawFd, OwnedFd, RawFd};
 use std::os::unix::fs::{FileTypeExt, MetadataExt};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
 use wayland_client::Connection;
 
 /// The `/proc` mount, for callers with no reason to read another tree.
@@ -340,12 +341,206 @@ fn resolve_env_socket(
     Some(runtime.join(display))
 }
 
+/// How long a compositor socket may take to complete a connection.
+///
+/// `connect(2)` on a Unix stream blocks while the peer's accept queue is full, so a listener that
+/// never accepts — a squatter holding the path, or a compositor whose event loop has wedged —
+/// would otherwise park the host in a call that cannot be bounded from outside. Five seconds is
+/// long enough for a loaded compositor and short enough that a wedged one is reported, not waited
+/// on.
+pub const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Why [`connect_bounded`] did not produce a stream.
+#[derive(Debug)]
+pub enum ConnectError {
+    /// The socket did not complete the connection within the deadline.
+    Timeout {
+        /// The deadline that elapsed.
+        waited: Duration,
+    },
+    /// The address could not be built, or the socket could not be connected.
+    Io(std::io::Error),
+}
+
+impl std::fmt::Display for ConnectError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Timeout { waited } => write!(f, "connect timed out after {waited:?}"),
+            Self::Io(error) => write!(f, "connect failed: {error}"),
+        }
+    }
+}
+
+impl std::error::Error for ConnectError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Timeout { .. } => None,
+            Self::Io(error) => Some(error),
+        }
+    }
+}
+
+/// Connect to the Unix socket at `path`, giving up after `timeout`.
+///
+/// `UnixStream::connect` is unbounded: on a Unix stream socket `connect(2)` waits for the peer to
+/// accept once its backlog is full. This opens the socket non-blocking, drives the connect with
+/// `poll(2)` until the deadline, and only then hands back a blocking `UnixStream` — which is the
+/// mode `wayland-client` expects.
+pub fn connect_bounded(
+    path: &Path,
+    timeout: Duration,
+) -> std::result::Result<UnixStream, ConnectError> {
+    let (addr, addr_len) = unix_addr(path)?;
+    // SAFETY: `socket(2)` with `SOCK_STREAM | SOCK_CLOEXEC` on `AF_UNIX` allocates one descriptor
+    // and touches no caller memory. `SOCK_CLOEXEC` is atomic with creation, so no child forked
+    // concurrently can inherit this socket.
+    let fd = unsafe { libc::socket(libc::AF_UNIX, libc::SOCK_STREAM | libc::SOCK_CLOEXEC, 0) };
+    if fd < 0 {
+        return Err(ConnectError::Io(std::io::Error::last_os_error()));
+    }
+    // SAFETY: `fd` was just returned by `socket(2)` above and nothing else owns it, so taking
+    // ownership is correct; every early return below closes it exactly once.
+    let owned: OwnedFd = unsafe { OwnedFd::from_raw_fd(fd) };
+    set_nonblocking(owned.as_raw_fd(), true)?;
+    let deadline = Instant::now() + timeout;
+    loop {
+        // SAFETY: `addr` is a live `sockaddr_un` whose family and path bytes were written by
+        // `unix_addr`, and `addr_len` is that value's true length; `connect` reads only that many
+        // bytes and no caller memory.
+        let rc = unsafe {
+            libc::connect(
+                owned.as_raw_fd(),
+                (&addr as *const libc::sockaddr_un).cast(),
+                addr_len,
+            )
+        };
+        if rc == 0 {
+            break;
+        }
+        let error = std::io::Error::last_os_error();
+        match error.raw_os_error() {
+            Some(libc::EINTR) => continue,
+            Some(libc::EISCONN) => break,
+            // `EAGAIN` is the Unix-socket form of "the accept queue is full, ask again"; the other
+            // two are the pending-connect answers for other socket families.
+            Some(libc::EAGAIN) | Some(libc::EINPROGRESS) | Some(libc::EALREADY) => {}
+            _ => return Err(ConnectError::Io(error)),
+        }
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(ConnectError::Timeout { waited: timeout });
+        }
+        let mut pfd = libc::pollfd {
+            fd: owned.as_raw_fd(),
+            events: libc::POLLOUT,
+            revents: 0,
+        };
+        let millis = i32::try_from(remaining.as_millis().max(1)).unwrap_or(i32::MAX);
+        // SAFETY: `pfd` is one live `pollfd` and the count is 1, so `poll` writes only into it.
+        let ready = unsafe { libc::poll(&mut pfd, 1, millis) };
+        if ready < 0 {
+            let error = std::io::Error::last_os_error();
+            if error.raw_os_error() == Some(libc::EINTR) {
+                continue;
+            }
+            return Err(ConnectError::Io(error));
+        }
+        if ready == 0 {
+            return Err(ConnectError::Timeout { waited: timeout });
+        }
+        // A pending error shows up in `revents` even while the queue is still full, so `SO_ERROR`
+        // decides whether this is "not accepted yet" or a real refusal.
+        if pfd.revents & libc::POLLERR != 0 {
+            match socket_error(owned.as_raw_fd())? {
+                0 | libc::EAGAIN | libc::EINPROGRESS | libc::EALREADY => {}
+                errno => return Err(ConnectError::Io(std::io::Error::from_raw_os_error(errno))),
+            }
+        }
+        // Back off instead of spinning: a full accept queue reports writability without making
+        // progress, so a tight loop would burn a core for the whole deadline.
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    set_nonblocking(owned.as_raw_fd(), false)?;
+    // SAFETY: `owned` is the sole owner of this now-connected descriptor; `into_raw_fd` releases
+    // it exactly once and the returned `UnixStream` becomes its only owner.
+    Ok(unsafe { UnixStream::from_raw_fd(owned.into_raw_fd()) })
+}
+
+/// Build the `sockaddr_un` for `path`, refusing a name no Unix address can hold.
+fn unix_addr(
+    path: &Path,
+) -> std::result::Result<(libc::sockaddr_un, libc::socklen_t), ConnectError> {
+    use std::os::unix::ffi::OsStrExt;
+    let bytes = path.as_os_str().as_bytes();
+    // SAFETY: `sockaddr_un` is plain-old-data; all-zero is a valid initial value and both fields
+    // read below are written first.
+    let mut addr: libc::sockaddr_un = unsafe { std::mem::zeroed() };
+    if bytes.is_empty() || bytes.len() >= addr.sun_path.len() {
+        return Err(ConnectError::Io(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "socket path is empty or longer than a Unix address",
+        )));
+    }
+    addr.sun_family = libc::AF_UNIX as libc::sa_family_t;
+    for (slot, byte) in addr.sun_path.iter_mut().zip(bytes) {
+        *slot = *byte as libc::c_char;
+    }
+    let len = std::mem::size_of::<libc::sa_family_t>() + bytes.len() + 1;
+    Ok((addr, len as libc::socklen_t))
+}
+
+/// Set or clear `O_NONBLOCK` on `fd`.
+fn set_nonblocking(fd: RawFd, nonblocking: bool) -> std::result::Result<(), ConnectError> {
+    // SAFETY: `fcntl` with `F_GETFL` reads only this descriptor's status flag word; `fd` is live
+    // for the caller and no caller memory is involved.
+    let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+    if flags < 0 {
+        return Err(ConnectError::Io(std::io::Error::last_os_error()));
+    }
+    let updated = if nonblocking {
+        flags | libc::O_NONBLOCK
+    } else {
+        flags & !libc::O_NONBLOCK
+    };
+    // SAFETY: as above; `F_SETFL` only stores `updated` into the descriptor's status flag word,
+    // and `updated` keeps every flag that was already set apart from `O_NONBLOCK`.
+    let rc = unsafe { libc::fcntl(fd, libc::F_SETFL, updated) };
+    if rc < 0 {
+        return Err(ConnectError::Io(std::io::Error::last_os_error()));
+    }
+    Ok(())
+}
+
+/// The pending socket error for `fd` (`SO_ERROR`), which `poll` reports without naming.
+fn socket_error(fd: RawFd) -> std::result::Result<i32, ConnectError> {
+    let mut errno: libc::c_int = 0;
+    let mut len = std::mem::size_of::<libc::c_int>() as libc::socklen_t;
+    // SAFETY: `errno` is a live `c_int`, `len` is its exact byte size, and `getsockopt` writes only
+    // within that object; `SO_ERROR` reads no caller-supplied option buffer.
+    let rc = unsafe {
+        libc::getsockopt(
+            fd,
+            libc::SOL_SOCKET,
+            libc::SO_ERROR,
+            (&mut errno as *mut libc::c_int).cast(),
+            &mut len,
+        )
+    };
+    if rc != 0 {
+        return Err(ConnectError::Io(std::io::Error::last_os_error()));
+    }
+    Ok(errno)
+}
+
 /// Connect to `path` and hand out the connection only if the peer passes `rule`.
 ///
 /// `Ok(None)` means "this candidate is unusable" and the caller moves on: the path does not exist,
-/// is a symlink (a planted link must not be followed), is not a socket, is owned by another uid, or
-/// the peer behind it failed authentication. Only a real error from building the Wayland
-/// connection is returned as `Err`.
+/// is a symlink (a planted link must not be followed), is not a socket, is owned by another uid,
+/// did not complete the connection within [`CONNECT_TIMEOUT`], or the peer behind it failed
+/// authentication. Only a real error from building the Wayland connection is returned as `Err`.
+///
+/// The connect itself is bounded, so a socket that accepts the request and never completes it
+/// costs one deadline instead of the caller's whole process.
 pub fn connect_verified(
     path: &Path,
     rule: PeerRule,
@@ -373,9 +568,20 @@ pub fn connect_verified(
         tracing::warn!(socket = %socket_name(path), "{what} is owned by another uid");
         return Ok(None);
     }
-    let stream = match UnixStream::connect(path) {
+    let stream = match connect_bounded(path, CONNECT_TIMEOUT) {
         Ok(stream) => stream,
-        Err(error) => {
+        // A connect that never completes means this candidate is unusable, not that the caller
+        // should stop looking: candidates exist precisely so a squatter holding one slot cannot
+        // deny the next. The deadline still bounds how long that squatter can cost.
+        Err(ConnectError::Timeout { waited }) => {
+            tracing::warn!(
+                socket = %socket_name(path),
+                ?waited,
+                "{what} did not accept the connection"
+            );
+            return Ok(None);
+        }
+        Err(ConnectError::Io(error)) => {
             // errno only: the socket name can itself be a caller-chosen temp path.
             tracing::warn!(errno = ?error.raw_os_error(), "{what} connect failed");
             return Ok(None);
@@ -655,6 +861,127 @@ mod tests {
         fn drop(&mut self) {
             let _ = std::fs::remove_dir_all(&self.dir);
         }
+    }
+
+    /// A listener whose accept queue is already full and which nothing ever accepts from.
+    ///
+    /// `listen(fd, 1)` bounds the queue at one, and the queue is then filled with non-blocking
+    /// connects until the kernel answers `EAGAIN`. Every accepted-but-unaccepted stream is kept
+    /// open here: dropping one would free its slot and make the next connect succeed.
+    struct FullBacklog {
+        dir: PathBuf,
+        path: PathBuf,
+        socket: libc::c_int,
+        _queued: Vec<UnixStream>,
+    }
+
+    impl FullBacklog {
+        fn new(tag: &str) -> Self {
+            let dir =
+                std::env::temp_dir().join(format!("ss-wayland-full-{tag}-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            let path = dir.join("wayland-0");
+            let (addr, addr_len) = unix_addr(&path).unwrap();
+            // SAFETY: `socket(2)` allocates one descriptor and touches no caller memory.
+            let socket =
+                unsafe { libc::socket(libc::AF_UNIX, libc::SOCK_STREAM | libc::SOCK_CLOEXEC, 0) };
+            assert!(socket >= 0, "socket: {:?}", std::io::Error::last_os_error());
+            // SAFETY: `addr` is the live `sockaddr_un` built above and `addr_len` is its length;
+            // `bind` reads only those bytes and writes nothing into caller memory.
+            let rc =
+                unsafe { libc::bind(socket, (&addr as *const libc::sockaddr_un).cast(), addr_len) };
+            assert_eq!(rc, 0, "bind: {:?}", std::io::Error::last_os_error());
+            // SAFETY: `socket` is bound to `path`; `listen` only changes its backlog state.
+            let rc = unsafe { libc::listen(socket, 1) };
+            assert_eq!(rc, 0, "listen: {:?}", std::io::Error::last_os_error());
+            let queued = fill_accept_queue(&addr, addr_len);
+            Self {
+                dir,
+                path,
+                socket,
+                _queued: queued,
+            }
+        }
+    }
+
+    /// Queue non-blocking connects until the kernel reports the queue is full.
+    ///
+    /// A blocking connect here would be the very hang this crate now refuses to perform, so each
+    /// attempt is non-blocking: `0` means the connection is queued, `EAGAIN` means the queue is
+    /// full and the next blocking connect would wait forever.
+    fn fill_accept_queue(addr: &libc::sockaddr_un, addr_len: libc::socklen_t) -> Vec<UnixStream> {
+        let mut queued = Vec::new();
+        for _ in 0..256 {
+            // SAFETY: `socket(2)` allocates one descriptor and touches no caller memory.
+            let fd =
+                unsafe { libc::socket(libc::AF_UNIX, libc::SOCK_STREAM | libc::SOCK_CLOEXEC, 0) };
+            assert!(fd >= 0, "socket: {:?}", std::io::Error::last_os_error());
+            set_nonblocking(fd, true).expect("a private socket can be made non-blocking");
+            // SAFETY: `addr` is the live `sockaddr_un` this test binds, `addr_len` is its length,
+            // and `fd` is owned here for the duration of the call.
+            let rc =
+                unsafe { libc::connect(fd, (addr as *const libc::sockaddr_un).cast(), addr_len) };
+            if rc == 0 {
+                // SAFETY: `fd` is connected and owned by this function; the `UnixStream` becomes
+                // its only owner and keeps the queued connection alive.
+                queued.push(unsafe { UnixStream::from_raw_fd(fd) });
+                continue;
+            }
+            let error = std::io::Error::last_os_error();
+            // SAFETY: the connect failed, so `fd` is connected to nothing and is owned only here;
+            // it is closed exactly once.
+            unsafe {
+                libc::close(fd);
+            }
+            assert_eq!(
+                error.raw_os_error(),
+                Some(libc::EAGAIN),
+                "filling the queue must end on EAGAIN, got {error}"
+            );
+            break;
+        }
+        assert!(
+            !queued.is_empty(),
+            "the queue accepted nothing, so it cannot be full"
+        );
+        queued
+    }
+
+    impl Drop for FullBacklog {
+        fn drop(&mut self) {
+            // SAFETY: `socket` was created by this struct's `socket(2)` and is closed exactly once.
+            unsafe {
+                libc::close(self.socket);
+            }
+            let _ = std::fs::remove_dir_all(&self.dir);
+        }
+    }
+
+    /// An unbounded `UnixStream::connect` would sit here until the peer accepted; the bounded one
+    /// reports a typed timeout at its deadline instead.
+    #[test]
+    fn a_connect_that_never_completes_times_out() {
+        let listener = FullBacklog::new("hang");
+        let deadline = Duration::from_millis(75);
+        let started = Instant::now();
+        let outcome = connect_bounded(&listener.path, deadline);
+        let elapsed = started.elapsed();
+        let Err(error) = outcome else {
+            panic!("a full accept queue must not connect, got Ok");
+        };
+        assert!(
+            matches!(error, ConnectError::Timeout { .. }),
+            "expected a timeout, got {error}"
+        );
+        assert!(
+            elapsed >= deadline,
+            "the deadline is a floor, not an immediate give-up: {elapsed:?}"
+        );
+        assert!(
+            elapsed < Duration::from_secs(5),
+            "the connect must be bounded, not indefinite: {elapsed:?}"
+        );
     }
 
     #[test]

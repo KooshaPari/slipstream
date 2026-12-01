@@ -818,31 +818,41 @@ mod tests {
         );
     }
 
-    /// `WAYLAND_SOCKET` is a number from the environment, so the check must be able to look at a
-    /// descriptor without owning it: a pipe (or any non-socket) reports no credentials and is left
-    /// open, which is what stops a malformed value from closing an unrelated descriptor.
+    /// The intent of this check: a non-socket descriptor reports no credentials, and the check must
+    /// leave the descriptor exactly as it found it — open and usable. The write therefore happens
+    /// while *both* pipe ends are still held (a closed read end would make it EPIPE, which says
+    /// nothing about what the check did), and both ends are closed by this test afterwards.
     #[test]
     fn a_non_socket_fd_reports_no_credentials_and_stays_open() {
         let mut fds = [0 as libc::c_int; 2];
         // SAFETY: `pipe(2)` writes exactly two descriptors into the two-element array supplied.
         let rc = unsafe { libc::pipe(fds.as_mut_ptr()) };
         assert_eq!(rc, 0);
-        assert!(peer_credentials_fd(fds[0]).is_none());
-        // The read end is still open, so closing it succeeds; the write end still accepts a byte.
-        // SAFETY: both descriptors were created by the `pipe(2)` above and are owned by this test,
-        // which closes each exactly once.
-        let closed = unsafe { libc::close(fds[0]) };
-        assert_eq!(
-            closed, 0,
-            "the check must not close a descriptor it did not own"
+        assert!(
+            peer_credentials_fd(fds[0]).is_none(),
+            "a pipe reports no peer credentials"
+        );
+        // Still open and still ours: `F_GETFD` succeeds only while the descriptor is valid, so a
+        // check that closed it would show up here as EBADF rather than as a silent success.
+        // SAFETY: `fcntl` with `F_GETFD` reads only this descriptor's flag word, and `fds[0]` is a
+        // live descriptor created by the `pipe(2)` above.
+        let flags = unsafe { libc::fcntl(fds[0], libc::F_GETFD) };
+        assert!(
+            flags >= 0,
+            "the check must not close a descriptor it did not own (errno {:?})",
+            std::io::Error::last_os_error()
         );
         let byte = [1u8];
-        // SAFETY: `fds[1]` is live and `byte` is a one-byte stack array, so the write stays in
-        // bounds.
+        // SAFETY: both ends are still open, so this cannot raise SIGPIPE; `fds[1]` is live and
+        // `byte` is a one-byte stack array, so the 1-byte write stays in bounds.
         let wrote = unsafe { libc::write(fds[1], byte.as_ptr().cast(), 1) };
-        assert_eq!(wrote, 1);
-        // SAFETY: `fds[1]` is still owned by this test and is closed exactly once here.
-        assert_eq!(unsafe { libc::close(fds[1]) }, 0);
+        assert_eq!(wrote, 1, "the pipe must still be usable after the check");
+        // SAFETY: both descriptors were created by the `pipe(2)` above and are owned by this test,
+        // which closes each exactly once here.
+        unsafe {
+            assert_eq!(libc::close(fds[0]), 0);
+            assert_eq!(libc::close(fds[1]), 0);
+        }
     }
 
     /// A relative `XDG_RUNTIME_DIR` must never be joined: the join would root the socket at this

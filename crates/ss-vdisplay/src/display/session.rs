@@ -298,16 +298,38 @@ fn default_bus(env: &EnvProbe, runtime: &str) -> String {
 
 #[cfg(target_os = "linux")]
 fn is_kwin_compositor_comm(comm: &str, cmdline: Option<&[u8]>) -> bool {
+    // NixOS wraps KWin in `kwin_wayland_wrapper`; Linux `comm` truncates that name to
+    // `.kwin_wayland-w` or `.kwin_wayland_w`. PipeWire has also observed `.kwin_wayland-wrapped`.
+    // Those names are not proof on their own, so require argv0 to name a real KWin executable.
     match comm {
         "kwin_wayland" => true,
-        ".kwin_wayland-w" => {
-            cmdline
-                .and_then(|args| args.split(|b| *b == 0).next())
-                .and_then(|arg| arg.rsplit(|b| *b == b'/').next())
-                == Some(b"kwin_wayland".as_slice())
-        }
+        ".kwin_wayland-w" => argv0_is(cmdline, &[b"kwin_wayland", b"kwin_wayland-wrapped"]),
+        ".kwin_wayland_w" => argv0_is(cmdline, &[b"kwin_wayland_wrapper"]),
+        ".kwin_wayland-wrapped" => argv0_is(
+            cmdline,
+            &[
+                b"kwin_wayland",
+                b"kwin_wayland_wrapper",
+                b"kwin_wayland-wrapped",
+            ],
+        ),
         _ => false,
     }
+}
+
+/// The `comm` names that stand for a WRAPPED KWin rather than a native one. Only these need the
+/// argv0 cross-check, so the `/proc/<pid>/cmdline` read is gated on membership here.
+#[cfg(target_os = "linux")]
+const WRAPPED_KWIN_COMMS: &[&str] =
+    &[".kwin_wayland-w", ".kwin_wayland_w", ".kwin_wayland-wrapped"];
+
+/// True when the first argv element (after stripping any directory) is one of `names`.
+#[cfg(target_os = "linux")]
+fn argv0_is(cmdline: Option<&[u8]>, names: &[&[u8]]) -> bool {
+    cmdline
+        .and_then(|args| args.split(|b| *b == 0).next())
+        .and_then(|arg| arg.rsplit(|b| *b == b'/').next())
+        .is_some_and(|arg| names.contains(&arg))
 }
 
 /// Detect the graphical session live for our uid right now (cheap, side-effect-free: a `/proc`
@@ -350,7 +372,7 @@ pub fn detect_active_session() -> ActiveSession {
                 continue;
             };
             let comm = comm.trim();
-            let kwin_cmdline = (comm == ".kwin_wayland-w")
+            let kwin_cmdline = WRAPPED_KWIN_COMMS.contains(&comm)
                 .then(|| {
                     let args = std::fs::read(pid_path.join("cmdline")).ok()?;
                     let after = std::fs::metadata(&pid_path).ok()?;
@@ -742,6 +764,31 @@ mod tests {
         assert!(!is_kwin_compositor_comm(
             ".kwin_wayland_w",
             Some(b"kwin_wayland\0")
+        ));
+        // NixOS `kwin_wayland_wrapper` truncated to 15 chars lands on `.kwin_wayland_w`, so the
+        // argv0 must name the wrapper itself, not merely contain a KWin-looking string.
+        assert!(is_kwin_compositor_comm(
+            ".kwin_wayland_w",
+            Some(b"kwin_wayland_wrapper\0--wayland\0")
+        ));
+        assert!(!is_kwin_compositor_comm(
+            ".kwin_wayland_w",
+            Some(b"/usr/bin/some-other-wrapper\0")
+        ));
+        // PipeWire has observed an untruncated `.kwin_wayland-wrapped`, which can be reached with
+        // either the plain KWin binary or the wrapper as argv0.
+        assert!(is_kwin_compositor_comm(
+            ".kwin_wayland-wrapped",
+            Some(b"/run/current-system/sw/bin/kwin_wayland-wrapped\0")
+        ));
+        assert!(is_kwin_compositor_comm(
+            ".kwin_wayland-w",
+            Some(b"/run/current-system/sw/bin/kwin_wayland-wrapped\0")
+        ));
+        assert!(!is_kwin_compositor_comm(".kwin_wayland-wrapped", None));
+        assert!(!is_kwin_compositor_comm(
+            ".kwin_wayland-wrapped",
+            Some(b".kwin_wayland-nope\0")
         ));
         assert!(!is_kwin_compositor_comm("kwin_wayland_x", None));
         assert!(!is_kwin_compositor_comm(".kwin_wayland_x", None));

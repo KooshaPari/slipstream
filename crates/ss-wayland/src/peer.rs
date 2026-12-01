@@ -1,9 +1,9 @@
 //! The check itself: `SO_PEERCRED`, `/proc/<pid>/{exe,comm}`, and `lstat`-before-`connect`.
 //!
-//! Nothing here trusts a string the peer chose. `comm` and `argv[0]` are only consulted as a
-//! fallback for the case where the image genuinely *is* an interpreter (a distribution wrapper
-//! script), and only after the kernel's credential and the `/proc` executable link have both been
-//! read successfully.
+//! Nothing here trusts a string the peer chose. Identity comes from the executable image: the
+//! kernel's `SO_PEERCRED` pid, and `/proc/<pid>/exe` resolved to a realpath whose inode is the one
+//! the kernel holds open for that pid. `comm` is carried for diagnostics only and never decides
+//! anything, because it is a 15-byte name the peer chooses for itself (`PR_SET_NAME`).
 
 use anyhow::{bail, Context, Result};
 use std::os::fd::{AsRawFd, FromRawFd, RawFd};
@@ -136,7 +136,7 @@ pub fn peer_credentials_fd(fd: RawFd) -> Option<PeerCredentials> {
 pub fn peer_identity(pid: i32, proc_root: &Path) -> Option<PeerIdentity> {
     let dir = proc_root.join(pid.to_string());
     let uid = std::fs::metadata(&dir).ok()?.uid();
-    let exe = resolve_exe(std::fs::read_link(dir.join("exe")).ok()?)?;
+    let exe = resolve_exe(&dir.join("exe"))?;
     let comm = std::fs::read_to_string(dir.join("comm"))
         .map(|c| c.trim().to_string())
         .unwrap_or_default();
@@ -148,16 +148,54 @@ pub fn peer_identity(pid: i32, proc_root: &Path) -> Option<PeerIdentity> {
     })
 }
 
-/// `/proc/<pid>/exe` on a process whose binary was replaced on disk resolves to
-/// `<path> (deleted)`. The process is still the same image at the same path, so drop the marker
-/// rather than refusing the whole session after a routine package upgrade.
-fn resolve_exe(link: PathBuf) -> Option<PathBuf> {
-    let text = link.to_string_lossy();
-    let stripped = text.strip_suffix(" (deleted)").unwrap_or(text.as_ref());
-    if stripped.is_empty() {
+/// Resolve `<proc>/<pid>/exe` to the image the kernel is executing, or `None` when the three facts
+/// that name an executable disagree.
+///
+/// `exe` is a symlink in a tree the peer can influence, so a file name is not identity: a process
+/// can `exec` a symlink called `kwin_wayland` that points at anything. The name is therefore taken
+/// from the path *after* every symlink component is resolved (`realpath`), and that path must name
+/// the very inode the kernel holds open for this pid. A script is refused outright: for a script
+/// the kernel's `exe` is its interpreter and the script text is peer-chosen data, so accepting one
+/// would hand the decision back to a name the peer controls.
+///
+/// A binary replaced on disk under the running process is refused too: its path no longer names
+/// the running inode, and there is no second source that could re-establish which image it was.
+/// Restarting the compositor restores a verifiable identity.
+fn resolve_exe(proc_exe: &Path) -> Option<PathBuf> {
+    // The inode the kernel actually executes. `metadata` follows the magic link and keeps working
+    // for a binary that was replaced on disk, which is what makes the comparison below meaningful.
+    let image = std::fs::metadata(proc_exe).ok()?;
+    if !image.is_file() {
         return None;
     }
-    Some(PathBuf::from(stripped))
+    let real = std::fs::canonicalize(proc_exe).ok()?;
+    let landed = std::fs::metadata(&real).ok()?;
+    // The canonical path must still be the running image. A link swapped between the two reads, or
+    // a path that names a different inode than the one the kernel executes, refuses here.
+    if landed.dev() != image.dev() || landed.ino() != image.ino() {
+        return None;
+    }
+    if is_script(&real) {
+        return None;
+    }
+    Some(real)
+}
+
+/// `true` when `path` is an interpreter script rather than a compiled image.
+///
+/// The shebang is the only thing that makes a file an interpreter script to `execve`, and the file
+/// must be readable to be exec'd at all, so an unreadable or truncated file is refused rather than
+/// guessed at.
+fn is_script(path: &Path) -> bool {
+    use std::io::Read;
+    let Ok(mut file) = std::fs::File::open(path) else {
+        return true;
+    };
+    let mut magic = [0u8; 2];
+    match file.read_exact(&mut magic) {
+        Ok(()) => magic == *b"#!",
+        Err(_) => true,
+    }
 }
 
 /// `true` when `name` is a KWin executable name.
@@ -173,7 +211,10 @@ fn is_kwin_name(name: &str) -> bool {
         || name == "kwin_x11"
 }
 
-/// Interpreters a KDE wrapper script can hand the compositor role to.
+/// Interpreters a KWin image check refuses explicitly.
+///
+/// A compositor is a compiled binary, so an interpreter image can never be KWin — and its `comm`
+/// is the peer's own `PR_SET_NAME` choice, which is exactly the spoofable name this check removed.
 fn is_interpreter(name: &str) -> bool {
     matches!(
         name,
@@ -193,16 +234,14 @@ fn is_interpreter(name: &str) -> bool {
 
 /// Whether the peer's *image* is KWin.
 ///
-/// The executable link is the decisive fact. Only when the image is an interpreter — a distribution
-/// wrapper script, whose `exe` is `/bin/sh` or `/usr/bin/python3` by construction — does the
-/// kernel-recorded `comm` decide, and then only as a name match on top of an already-verified
-/// credential, executable and uid.
+/// The executable link is the only input. `comm` is deliberately not consulted: it is a 15-byte
+/// string the peer sets with `PR_SET_NAME`, so letting it decide — even "on top of" a verified
+/// uid — would let any same-uid process claim the compositor role by naming itself `kwin_wayland`.
+/// A wrapper script is refused with it: the script's `exe` is its interpreter, not KWin.
 fn image_is_kwin(identity: &PeerIdentity) -> bool {
     let exe_name = identity.exe_name();
-    if is_kwin_name(&exe_name) {
-        return true;
-    }
-    is_interpreter(&exe_name.to_ascii_lowercase()) && is_kwin_name(&identity.comm)
+    let normalised = exe_name.trim_start_matches('.').to_ascii_lowercase();
+    !is_interpreter(&normalised) && is_kwin_name(&exe_name)
 }
 
 /// Apply the caller's rule to a peer, or explain why it is refused.
@@ -504,22 +543,73 @@ mod tests {
     use super::*;
     use std::io::Write;
 
-    /// A `/proc` fixture: one pid whose `exe` link and `comm` the test controls.
+    /// The bytes `execve` dispatches as a compiled image, so a fixture file is not mistaken for a
+    /// script.
+    const ELF_MAGIC: &[u8] = b"\x7fELF\x02\x01\x01";
+
+    fn set_executable(path: &Path) {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    /// A `/proc` fixture: one pid whose `exe` link and `comm` the test controls, backed by a real
+    /// file so the link resolves to an inode.
+    ///
+    /// Identity requires a realpath that names the running image, so a fixture pointing at an
+    /// arbitrary `/usr/bin/...` string would only prove that a path which does not exist is
+    /// refused. The fixture materialises the image it claims, which is what makes the spoofing
+    /// cases below real cases.
     struct ProcFixture {
         root: PathBuf,
         pid: i32,
     }
 
     impl ProcFixture {
-        fn new(tag: &str, exe: &str, comm: &str) -> Self {
+        /// `<root>/bin/<image>` is a regular file holding `contents`; `<root>/<pid>/exe` links to it.
+        fn with_image(tag: &str, image: &str, contents: &[u8], comm: &str) -> Self {
             let pid = std::process::id() as i32;
             let root = std::env::temp_dir().join(format!("ss-wayland-{tag}-{pid}"));
             let _ = std::fs::remove_dir_all(&root);
+            let bin = root.join("bin");
+            std::fs::create_dir_all(&bin).unwrap();
+            let image_path = bin.join(image);
+            std::fs::write(&image_path, contents).unwrap();
+            set_executable(&image_path);
             let dir = root.join(pid.to_string());
             std::fs::create_dir_all(&dir).unwrap();
-            std::os::unix::fs::symlink(exe, dir.join("exe")).unwrap();
+            std::os::unix::fs::symlink(&image_path, dir.join("exe")).unwrap();
             std::fs::write(dir.join("comm"), format!("{comm}\n")).unwrap();
             Self { root, pid }
+        }
+
+        /// A compiled-image fixture: `<root>/bin/<image>` is not a script.
+        fn new(tag: &str, image: &str, comm: &str) -> Self {
+            Self::with_image(tag, image, ELF_MAGIC, comm)
+        }
+
+        /// A fixture whose `exe` lands on a symlink named `link_name` that points at `target`:
+        /// the shape of an impostor, a name that matches over an image that does not.
+        fn linked(tag: &str, link_name: &str, target: &str, comm: &str) -> Self {
+            let fixture = Self::new(tag, target, comm);
+            let bin = fixture.root.join("bin");
+            let link = bin.join(link_name);
+            std::os::unix::fs::symlink(bin.join(target), &link).unwrap();
+            let exe = fixture.exe_link();
+            std::fs::remove_file(&exe).unwrap();
+            std::os::unix::fs::symlink(&link, &exe).unwrap();
+            fixture
+        }
+
+        fn exe_link(&self) -> PathBuf {
+            self.root.join(self.pid.to_string()).join("exe")
+        }
+
+        fn image_path(&self, image: &str) -> PathBuf {
+            self.root.join("bin").join(image)
+        }
+
+        fn identity(&self) -> Option<PeerIdentity> {
+            peer_identity(self.pid, &self.root)
         }
     }
 
@@ -570,19 +660,30 @@ mod tests {
     #[test]
     fn a_credentialled_real_socket_is_authenticated() {
         let listener = Listener::new("ok");
-        let fixture = ProcFixture::new("ok", "/usr/bin/kwin_wayland", "kwin_wayland");
+        let fixture = ProcFixture::new("ok", "kwin_wayland", "kwin_wayland");
         let connection = connect_verified(&listener.path, PeerRule::KWin, &fixture.root, "test")
             .unwrap()
             .expect("an authenticated KWin peer must be accepted");
         drop(connection);
-        let identity = peer_identity(fixture.pid, &fixture.root).unwrap();
+        let identity = fixture.identity().unwrap();
         assert_eq!(identity.uid, own_uid());
+    }
+
+    /// The genuine case for the identity rule alone: a compiled image named `kwin_wayland` behind a
+    /// same-uid `/proc` entry is KWin, and its resolved path is what the decision was made on.
+    #[test]
+    fn a_real_kwin_image_is_accepted() {
+        let fixture = ProcFixture::new("genuine", "kwin_wayland", "kwin_wayland");
+        let identity = fixture.identity().expect("a real image has an identity");
+        assert_eq!(identity.exe_name(), "kwin_wayland");
+        assert_eq!(identity.exe, fixture.image_path("kwin_wayland"));
+        assert!(peer_allowed(&own_credentials(), &identity, PeerRule::KWin).is_ok());
     }
 
     #[test]
     fn a_symlink_at_the_socket_path_is_refused() {
         let listener = Listener::new("link");
-        let fixture = ProcFixture::new("link", "/usr/bin/kwin_wayland", "kwin_wayland");
+        let fixture = ProcFixture::new("link", "kwin_wayland", "kwin_wayland");
         let link = listener.dir.join("wayland-planted");
         std::os::unix::fs::symlink(&listener.path, &link).unwrap();
         assert!(
@@ -596,7 +697,7 @@ mod tests {
     #[test]
     fn a_regular_file_at_the_socket_path_is_refused() {
         let listener = Listener::new("file");
-        let fixture = ProcFixture::new("file", "/usr/bin/kwin_wayland", "kwin_wayland");
+        let fixture = ProcFixture::new("file", "kwin_wayland", "kwin_wayland");
         let file = listener.dir.join("not-a-socket");
         let mut handle = std::fs::File::create(&file).unwrap();
         handle.write_all(b"planted").unwrap();
@@ -612,8 +713,8 @@ mod tests {
     /// other executable is not KWin, and `comm` alone must never be enough.
     #[test]
     fn comm_alone_is_not_identity() {
-        let fixture = ProcFixture::new("squat", "/usr/bin/squatter", "kwin_wayland");
-        let identity = peer_identity(fixture.pid, &fixture.root).unwrap();
+        let fixture = ProcFixture::new("squat", "squatter", "kwin_wayland");
+        let identity = fixture.identity().unwrap();
         let refused = peer_allowed(&own_credentials(), &identity, PeerRule::KWin);
         assert!(
             refused.is_err(),
@@ -621,19 +722,60 @@ mod tests {
         );
     }
 
-    /// The distribution-wrapper case: the image really is an interpreter, so the kernel-recorded
-    /// name is the only remaining signal — and it is accepted only because exe/uid already passed.
+    /// The name that matches but the image that does not: `kwin_wayland` is a symlink to another
+    /// binary. The canonical path is what decides, so this is refused even though the basename of
+    /// the link, and `comm`, both say KWin.
     #[test]
-    fn interpreter_wrapper_is_recognised_by_image_and_name() {
-        let fixture = ProcFixture::new("wrap", "/usr/bin/bash", ".kwin_wayland-w");
-        let identity = peer_identity(fixture.pid, &fixture.root).unwrap();
-        assert!(peer_allowed(&own_credentials(), &identity, PeerRule::KWin).is_ok());
+    fn a_symlink_named_kwin_to_another_image_is_refused() {
+        let fixture = ProcFixture::linked("linkexe", "kwin_wayland", "true", "kwin_wayland");
+        let identity = fixture
+            .identity()
+            .expect("the link resolves to a real image, so there is an identity to judge");
+        assert_eq!(
+            identity.exe_name(),
+            "true",
+            "the image is the link target, not the link name"
+        );
+        assert!(
+            peer_allowed(&own_credentials(), &identity, PeerRule::KWin).is_err(),
+            "a symlink called kwin_wayland over another binary must be refused"
+        );
+    }
+
+    /// A script named `kwin_wayland` whose interpreter is python. `exe` for the peer would be the
+    /// interpreter, and the script text is peer-chosen data, so there is no image to authenticate.
+    #[test]
+    fn a_script_named_kwin_is_refused() {
+        let fixture = ProcFixture::with_image(
+            "script",
+            "kwin_wayland",
+            b"#!/usr/bin/python3\nprint('not a compositor')\n",
+            "kwin_wayland",
+        );
+        assert!(
+            fixture.identity().is_none(),
+            "a shebang image must fail closed, not be treated as KWin"
+        );
+        assert!(!peer_is(fixture.pid, PeerRule::KWin, &fixture.root));
+    }
+
+    /// The same peer seen through an interpreter: its own `exe` is python, and its `comm` saying
+    /// `kwin_wayland` must not rescue it now that the comm fallback is gone.
+    #[test]
+    fn an_interpreter_image_is_refused_however_it_names_itself() {
+        assert!(is_interpreter("python3"));
+        let fixture = ProcFixture::new("wrap", "python3", ".kwin_wayland-w");
+        let identity = fixture.identity().unwrap();
+        assert!(
+            peer_allowed(&own_credentials(), &identity, PeerRule::KWin).is_err(),
+            "an interpreter image is never a compositor, whatever comm claims"
+        );
     }
 
     #[test]
     fn a_foreign_uid_is_refused() {
-        let fixture = ProcFixture::new("uid", "/usr/bin/kwin_wayland", "kwin_wayland");
-        let identity = peer_identity(fixture.pid, &fixture.root).unwrap();
+        let fixture = ProcFixture::new("uid", "kwin_wayland", "kwin_wayland");
+        let identity = fixture.identity().unwrap();
         let mut credentials = own_credentials();
         credentials.uid += 1;
         assert!(peer_allowed(&credentials, &identity, PeerRule::KWin).is_err());
@@ -642,8 +784,8 @@ mod tests {
 
     #[test]
     fn a_proc_uid_mismatch_is_refused() {
-        let fixture = ProcFixture::new("proc-uid", "/usr/bin/kwin_wayland", "kwin_wayland");
-        let mut identity = peer_identity(fixture.pid, &fixture.root).unwrap();
+        let fixture = ProcFixture::new("proc-uid", "kwin_wayland", "kwin_wayland");
+        let mut identity = fixture.identity().unwrap();
         identity.uid = identity.uid.wrapping_add(1);
         assert!(peer_allowed(&own_credentials(), &identity, PeerRule::SameUid).is_err());
     }
@@ -662,11 +804,17 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
+    /// A binary replaced on disk under the running process: its path no longer names the inode the
+    /// kernel executes, so the image cannot be identified and the peer is refused. Restarting the
+    /// compositor restores a verifiable identity.
     #[test]
-    fn a_deleted_binary_keeps_its_path() {
-        assert_eq!(
-            resolve_exe(PathBuf::from("/usr/bin/kwin_wayland (deleted)")).unwrap(),
-            PathBuf::from("/usr/bin/kwin_wayland")
+    fn a_binary_replaced_on_disk_is_refused() {
+        let fixture = ProcFixture::new("replaced", "kwin_wayland", "kwin_wayland");
+        assert!(fixture.identity().is_some());
+        std::fs::remove_file(fixture.image_path("kwin_wayland")).unwrap();
+        assert!(
+            fixture.identity().is_none(),
+            "a path that no longer names the running image must not identify the peer"
         );
     }
 

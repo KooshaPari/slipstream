@@ -34,7 +34,7 @@ call :CheckOne
 if defined PAYLOAD_FAILED goto GuardFailed
 
 pushd "%SCRIPT_DIR%"
-dotnet build Slipstream.wixproj -c Release -p:OutputPath=bin/
+dotnet build Slipstream.wixproj -c Release -p:OutputPath=bin/ -t:Rebuild
 set RC=%ERRORLEVEL%
 popd
 if "%RC%"=="0" echo MSI written to "%SCRIPT_DIR%bin\Slipstream.msi"

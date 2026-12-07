@@ -1131,7 +1131,7 @@ mod tests {
                 port: 19777,
                 source: Slipstream1Source::Synthetic,
                 seconds: 0,
-                frames: 25,
+                frames: 100, // keep each C-ABI session alive through renegotiation and video pulls
                 max_sessions: 3,
                 max_concurrent: 1,
                 require_pairing: false,

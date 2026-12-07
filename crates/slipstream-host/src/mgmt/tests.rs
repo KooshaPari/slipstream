@@ -736,9 +736,13 @@ async fn compositors_lists_all_backends_with_flags() {
         assert!(c["default"].is_boolean());
         assert!(c["label"].as_str().is_some_and(|s| !s.is_empty()));
         if c["id"] == "windows" {
+            // The Windows backend is native here; on other platforms it is not available.
+            #[cfg(target_os = "windows")]
+            assert_eq!(c["available"], true, "Windows backend is native on Windows");
+            #[cfg(not(target_os = "windows"))]
             assert_eq!(
                 c["available"], false,
-                "Windows backend is never available on Linux"
+                "Windows backend is never available off Windows"
             );
         }
     }

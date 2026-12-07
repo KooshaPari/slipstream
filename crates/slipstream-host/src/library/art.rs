@@ -62,8 +62,8 @@ pub(crate) fn fetch_image(url: &str) -> Option<(Vec<u8>, String)> {
 /// opposed to an `http(s)`/`data:` URL or an already-relative host proxy path. Provider plugins that
 /// run on the host set these: the reconcile payload stays small
 /// (paths, not inlined bytes, so it scales to thousands of titles) and the host serves the bytes
-/// through the art proxy, exactly like Steam's cache art. Absolute Linux paths are accepted;
-/// proxy paths and URLs are not.
+/// through the art proxy, exactly like Steam's cache art. Absolute paths are accepted, including
+/// Unix-style `/…` paths carried over from Linux hosts or config; proxy paths and URLs are not.
 pub fn is_local_art_path(v: &str) -> bool {
     if v.starts_with("http://") || v.starts_with("https://") || v.starts_with("data:") {
         return false;
@@ -71,7 +71,10 @@ pub fn is_local_art_path(v: &str) -> bool {
     if v.starts_with("/api/v1/library/art/") {
         return false;
     }
-    std::path::Path::new(v).is_absolute()
+    // A leading `/` is absolute on Unix but merely root-relative on Windows, where `Path::is_absolute`
+    // also requires a drive/UNC prefix. Artwork values are portable strings, so honor the Unix form
+    // on every platform instead of silently treating it as a relative path.
+    v.starts_with('/') || std::path::Path::new(v).is_absolute()
 }
 
 /// Read a local image file into `(bytes, content-type)` for the art proxy. `None` if it isn't an

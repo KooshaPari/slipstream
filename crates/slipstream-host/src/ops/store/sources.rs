@@ -235,7 +235,12 @@ mod tests {
 
     #[test]
     fn published_index_signature_verifies() {
-        let bytes = include_bytes!("../../../../../plugin-index/v1/index.json");
+        // Signatures cover the exact document bytes. Git may check the file out with native CRLF
+        // endings on Windows, so normalize to the canonical LF bytes the signer used. This mirrors
+        // the exact bytes the host fetches over HTTP.
+        let raw = include_bytes!("../../../../../plugin-index/v1/index.json");
+        let normalized = String::from_utf8_lossy(raw).replace("\r\n", "\n");
+        let bytes = normalized.as_bytes();
         let signature = include_str!("../../../../../plugin-index/v1/index.json.sig");
         let keys = Source::official().keys();
 

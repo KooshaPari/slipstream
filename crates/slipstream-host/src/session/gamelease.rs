@@ -1227,6 +1227,9 @@ mod tests {
     /// filter off ([`crate::procscan::Scanner::find`] skips it), so nothing downstream can notice.
     #[test]
     fn a_launch_always_gets_a_reference_instant_to_adopt_against() {
+        // The timestamp filter only exists where the process scanner matches processes (Linux today).
+        // On platforms without a matcher, `None` intentionally disables the filter.
+        #[cfg(target_os = "linux")]
         assert!(
             launch_clock().is_some(),
             "no launch reference on a platform that matches processes — every pre-existing \

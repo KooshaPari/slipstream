@@ -605,11 +605,14 @@ mod pump_tests {
         // as a failed open. Without the guard: ~1 reopen per heartbeat (20 ms) ≈ 25 opens in
         // 500 ms. With backoff 10→20→40 (cap): ≈ 7.
         let h = start_tuned(0, true, Duration::from_secs(10));
-        std::thread::sleep(Duration::from_millis(500));
+        // Schedule-sensitive: the pump sleeps in 10/20/40 ms backoff steps, so a loaded Windows
+        // runner can wake late enough that a fixed 500 ms sample sees only one open. Widen the
+        // window well past the largest backoff step while keeping the churn bound strict.
+        std::thread::sleep(Duration::from_millis(1_500));
         let opens = h.opens.load(Ordering::SeqCst);
         assert!(opens >= 2, "must keep retrying (got {opens})");
         assert!(
-            opens <= 15,
+            opens <= 40,
             "must back off, not churn per heartbeat (got {opens})"
         );
         drop(h.tx);

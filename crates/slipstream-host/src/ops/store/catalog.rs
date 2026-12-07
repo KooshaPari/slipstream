@@ -258,25 +258,42 @@ mod tests {
     /// on someone's host.
     #[test]
     fn ureq_returns_304_as_ok() {
-        use std::io::Write as _;
+        use std::io::{ErrorKind, Read as _, Write as _};
+        use std::sync::mpsc;
+        use std::time::Duration;
+        use ureq::OrAnyStatus as _;
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
+        let (stop_tx, stop_rx) = mpsc::channel();
         let server = std::thread::spawn(move || {
-            if let Ok((mut sock, _)) = listener.accept() {
-                let _ = sock.write_all(b"HTTP/1.1 304 Not Modified\r\nETag: \"x\"\r\n\r\n");
-                let _ = sock.flush();
+            listener.set_nonblocking(true).unwrap();
+            while stop_rx.try_recv().is_err() {
+                match listener.accept() {
+                    Ok((mut sock, _)) => {
+                        sock.set_read_timeout(Some(Duration::from_millis(200))).ok();
+                        let mut request = [0u8; 1024];
+                        let _ = sock.read(&mut request);
+                        let _ = sock.write_all(b"HTTP/1.1 304 Not Modified\r\nContent-Length: 0\r\nETag: \"x\"\r\nConnection: close\r\n\r\n");
+                        let _ = sock.flush();
+                    }
+                    Err(e) if e.kind() == ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(10));
+                    }
+                    Err(_) => break,
+                }
             }
         });
 
         let resp = ureq::get(&format!("http://{addr}/index.json"))
             .set("If-None-Match", "\"x\"")
-            .call();
+            .timeout(Duration::from_secs(5))
+            .call()
+            .or_any_status()
+            .expect("transport error");
+        let _ = stop_tx.send(());
         let _ = server.join();
 
-        match resp {
-            Ok(r) => assert_eq!(r.status(), 304, "304 must arrive as Ok, and be checked for"),
-            Err(e) => panic!("ureq now reports 304 as an error ({e}) — fetch() must be updated"),
-        }
+        assert_eq!(resp.status(), 304, "304 must be checked for");
     }
 
     #[test]

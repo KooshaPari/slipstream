@@ -57,6 +57,7 @@
   bun,
   nodejs,
   makeWrapper,
+  stdenv,
   stdenvNoCC,
   # bun2nix (github:nix-community/bun2nix, pinned in flake.nix): `.fetchBunDeps` turns a generated
   # `bun.nix` into bun's global install cache, and `.hook` runs an offline `bun install` off it.
@@ -106,7 +107,10 @@ let
       mit
       asl20
     ];
-    platforms = [ "x86_64-linux" ]; # NVENC desktop host; matches the RPM's ExclusiveArch: x86_64
+    platforms = [
+      "x86_64-linux"
+      "aarch64-linux"
+    ]; # NVENC is x86_64-only; aarch64 builds the default non-NVENC host
     maintainers = [ ];
   };
 
@@ -140,8 +144,11 @@ in
     // {
       pname = "slipstream-host";
       # HOST ONLY — the tray is a separate derivation (see the note above; co-building crashes it).
+      # NVENC + Vulkan-Video are x86_64-only feature sets; aarch64 gets default host features,
+      # matching crates/slipstream-host/Cargo.toml where the nvenc dep is x86_64-gated.
       cargoExtraArgs =
-        "--locked -p slipstream-host " + "--features slipstream-host/nvenc,slipstream-host/vulkan-encode";
+        "--locked -p slipstream-host "
+        + lib.optionalString stdenv.hostPlatform.isx86_64 "--features slipstream-host/nvenc,slipstream-host/vulkan-encode";
 
       SLIPSTREAM_BUILD_VERSION = buildVersion;
 

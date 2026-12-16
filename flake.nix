@@ -28,9 +28,12 @@
       bun2nix,
     }:
     let
-      # Linux/x86_64 only — the host encodes with desktop NVENC and CI publishes no aarch64 leg
-      # (mirrors the RPM's `ExclusiveArch: x86_64`). Add a system here once there's an arm64 build.
-      systems = [ "x86_64-linux" ];
+      # Linux only. x86_64 keeps desktop NVENC; aarch64 builds the default non-NVENC host
+      # (NVENC is gated to x86_64 in packages.nix and the module). No aarch64 CI leg yet.
+      systems = [
+        "x86_64-linux"
+        "aarch64-linux"
+      ];
       forAllSystems = f: nixpkgs.lib.genAttrs systems (system: f system);
 
       # The workspace version is the single source of truth (crates/*/Cargo.toml inherit it).

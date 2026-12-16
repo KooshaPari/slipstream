@@ -338,8 +338,11 @@ in
     (mkIf (cfg.host.enable || cfg.client.enable) {
       assertions = [
         {
-          assertion = system == "x86_64-linux";
-          message = "services.slipstream is x86_64-linux only (desktop NVENC host; no aarch64 build).";
+          assertion = builtins.elem system [
+            "x86_64-linux"
+            "aarch64-linux"
+          ];
+          message = "services.slipstream supports x86_64-linux (NVENC) and aarch64-linux (non-NVENC) only.";
         }
       ];
       # The GPU driver libs the binaries dlopen at runtime (libcuda / libnvidia-encode / libEGL /

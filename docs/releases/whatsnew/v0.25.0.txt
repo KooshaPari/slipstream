@@ -1,0 +1,3 @@
+• Windows gets an install script for the host and the web console, and host cards show a Windows mark.
+• Opt in with SLIPSTREAM_ABR_WITHIN_REQUESTED=1 and the client adapts bitrate around the rate you started at.
+• The Linux host authenticates KWin sockets, and GameStream FEC leaves room inside the bitrate you set.

@@ -1,8 +1,9 @@
 {
   "name": "slipstream-decky",
-  "version": "0.24.0",
+  "version": "0.25.0",
   "packageManager": "pnpm@10.12.4",
   "description": "SteamOS / Steam Deck Gaming-Mode launcher for the Slipstream streaming client.",
+  "repository": "https://github.com/vindeckyy/slipstream",
   "type": "module",
   "scripts": {
     "build": "rollup -c",

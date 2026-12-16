@@ -58,6 +58,65 @@ jobs:
           cmp "$RUNNER_TEMP/openapi.json" api/openapi.json
           cmp api/openapi.json docs-site/public/openapi.json
 
+  ss-wayland:
+    name: ss-wayland
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install native dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential clang libclang-dev pkg-config libwayland-dev
+
+      - uses: dtolnay/rust-toolchain@6c977a6ca4077a0ceb28ffbe03f59d46e9ac8772 # master, pinned
+        with:
+          toolchain: 1.96.0
+          components: clippy
+
+      # ss-wayland is Linux-only (cfg(target_os = "linux")) and had no CI gate, so a regression in
+      # the peer-identity check or the bounded compositor connect could ship with green checks.
+      # Build, lint and test it explicitly.
+      - run: cargo build -p ss-wayland --locked
+      - run: cargo clippy -p ss-wayland --all-targets --locked -- -D warnings
+      - run: cargo test -p ss-wayland --locked
+
+  # Workspace members that no job built, linted or tested, so their own suites were never run
+  # anywhere. These compile without a GPU/FFmpeg/PipeWire toolchain, so they get the same gate as
+  # the core crates: clippy with `-D warnings` (which also lints the workspace path dependencies)
+  # and the tests. Crates that need a heavier native stack (ss-encode, ss-capture, ss-presenter,
+  # ss-inject, ss-ffvk, pyrowave-sys, and ss-client-core/ss-console-ui through it) are still
+  # uncovered; they need dedicated jobs with their own system dependencies.
+  host-services:
+    name: Host service crates
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install native dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential clang libclang-dev pkg-config \
+            libdrm-dev libopus-dev libwayland-dev libxkbcommon-dev \
+            libgl-dev libegl-dev libgbm-dev libvulkan-dev
+
+      - uses: dtolnay/rust-toolchain@6c977a6ca4077a0ceb28ffbe03f59d46e9ac8772 # master, pinned
+        with:
+          toolchain: 1.96.0
+          components: clippy
+
+      - run: >-
+          cargo clippy --all-targets --locked -p ss-paths -p ss-update -p ss-gpu -p ss-zerocopy
+          -p ss-frame -p ss-clipboard -p slipstream-tray -- -D warnings
+      - run: >-
+          cargo test --locked
+          -p ss-paths -p ss-update -p ss-gpu -p ss-zerocopy -p ss-frame -p ss-clipboard
+          -p slipstream-tray
+
   windows-host:
     name: Windows host compile
     runs-on: ubuntu-24.04

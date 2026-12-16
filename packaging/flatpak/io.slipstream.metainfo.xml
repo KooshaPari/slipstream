@@ -61,6 +61,11 @@
 
   <!-- Bump on each release; the version/date should track the published bundle. -->
   <releases>
+    <release version="0.25.0" date="2026-12-07">
+      <description>
+        <p>Windows host and console install, opt-in adaptive bitrate, NixOS host unit options, and KWin, FEC, and setup-token fixes.</p>
+      </description>
+    </release>
     <release version="0.24.0" date="2026-09-25">
       <description>
         <p>Windows streaming host, web console polish, and host hardening.</p>
